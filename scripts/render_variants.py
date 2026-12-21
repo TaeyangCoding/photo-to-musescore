@@ -2,6 +2,7 @@
 """Render an approved pitched major-key MSCZ; no browser or publishing actions."""
 import argparse
 import copy
+from fractions import Fraction
 import json
 from pathlib import Path
 import re
@@ -72,7 +73,52 @@ def run(mscore, *args):
         raise RuntimeError(f'MuseScore failed ({result.returncode}): {result.stderr[-1500:]}')
 
 
-def verify(before, after, fifths, allowed_shifts):
+def harmony_onsets(path):
+    """Measure-relative quarter-note positions from partwise MusicXML."""
+    score = ET.parse(path).getroot()
+    parts = score.findall('part')
+    if score.tag != 'score-partwise' or not parts:
+        raise ValueError('Expected a partwise MusicXML timing export')
+    result = []
+    for pi, part in enumerate(parts):
+        divisions = None
+        for mi, measure in enumerate(part.findall('measure')):
+            cursor = Fraction()
+            for event in measure:
+                if event.tag == 'attributes':
+                    value = event.findtext('divisions')
+                    if value is not None:
+                        divisions = Fraction(value)
+                        if divisions <= 0:
+                            raise ValueError('Invalid MusicXML divisions')
+                elif event.tag == 'harmony':
+                    offset = Fraction(event.findtext('offset', '0'))
+                    if offset and divisions is None:
+                        raise ValueError('Missing divisions for harmony timing')
+                    onset = cursor + (offset / divisions if offset else 0)
+                    result.append((pi, mi, int(event.findtext('staff', '1')), onset))
+                elif event.tag in ('note', 'backup', 'forward'):
+                    if event.tag == 'note' and (event.find('chord') is not None or
+                                                event.find('grace') is not None):
+                        continue
+                    value = event.findtext('duration')
+                    if value is None or divisions is None:
+                        raise ValueError('Missing MusicXML duration or divisions')
+                    delta = Fraction(value) / divisions
+                    cursor += -delta if event.tag == 'backup' else delta
+    return result
+
+
+def verify_harmony_timing(before, after, expected_count):
+    a, b = harmony_onsets(before), harmony_onsets(after)
+    if len(a) != expected_count or len(b) != expected_count:
+        raise ValueError(f'MusicXML chord count differs from native score: {len(a)}, {len(b)}, expected {expected_count}')
+    for index, (source, target) in enumerate(zip(a, b), 1):
+        if source != target:
+            raise ValueError(f'Chord onset changed at symbol {index}: {source} -> {target}')
+
+
+def verify(before, after, fifths, allowed_shifts, *, timing_exports=None):
     key = after.findtext('.//KeySig/concertKey')
     if key != str(fifths):
         raise ValueError(f'Wrong exported key: {key}, expected {fifths}')
@@ -98,6 +144,10 @@ def verify(before, after, fifths, allowed_shifts):
                     raise ValueError(f'Unexpected chord {tag}')
             elif bv is None or (7*(int(bv)-int(av))) % 12 != shift % 12:
                 raise ValueError(f'Incorrect chord {tag} transposition')
+    if ha:
+        if timing_exports is None:
+            raise ValueError('Chord onset verification requires paired MusicXML exports')
+        verify_harmony_timing(*timing_exports, len(ha))
     return {'semitones': shift, 'notes': len(pa), 'chords': len(ha)}
 
 
@@ -146,6 +196,9 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.work_dir.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='variants-', dir=args.work_dir))
+    source_timing = work/'source-timing.musicxml'
+    if before.findall('.//Harmony/harmonyInfo'):
+        run(args.mscore, args.source, '-o', source_timing)
     created, reports = [], []
     for key in labels:
         fifths = KEYS[key]
@@ -162,7 +215,12 @@ def main():
                            targetKey=fifths, transposeKeySignatures=True,
                            transposeChordNames=True, useDoubleSharpsFlats=False)
             run(args.mscore, args.source, '--transpose', json.dumps(options), '-o', score)
-        report = verify(before, read_score(score), fifths, allowed)
+        timing_exports = None
+        if source_timing.is_file():
+            target_timing = stage/'target-timing.musicxml'
+            run(args.mscore, score, '-o', target_timing)
+            timing_exports = (source_timing, target_timing)
+        report = verify(before, read_score(score), fifths, allowed, timing_exports=timing_exports)
         run(args.mscore, score, '-o', stage/'score.pdf')
         run(args.mscore, score, '-r', args.dpi, '-o', stage/'page.png')
         pages = sorted(stage.glob('page-*.png'), key=lambda x:int(re.search(r'-(\d+)\.png$', x.name).group(1)))
