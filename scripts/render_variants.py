@@ -73,6 +73,37 @@ def run(mscore, *args):
         raise RuntimeError(f'MuseScore failed ({result.returncode}): {result.stderr[-1500:]}')
 
 
+def validate_export_pages(stage, key, pdfinfo):
+    single = stage / 'page.png'
+    images = sorted(stage.glob('page-*.png'))
+    if single.exists():
+        images.append(single)
+    result = subprocess.run(
+        [pdfinfo, str(stage / 'score.pdf')], capture_output=True, text=True
+    )
+    count = re.search(r'^Pages:[ \t]*([1-9][0-9]*)[ \t]*$', result.stdout, re.MULTILINE)
+    if result.returncode or count is None:
+        raise ValueError(f'Cannot verify export for {key}: PDF pages unknown, PNG pages {len(images)}')
+    pdf_pages = int(count[1])
+    if pdf_pages == 1 and images == [single] and single.is_file():
+        return images
+
+    numbered = []
+    for image in images:
+        match = re.fullmatch(r'page-([0-9]+)\.png', image.name)
+        if match and image.is_file():
+            numbered.append((int(match[1]), image))
+    numbered.sort()
+    if (len(images) == len(numbered) == pdf_pages
+            and all(number == index for index, (number, _) in enumerate(numbered, 1))):
+        return [image for _, image in numbered]
+    filenames = ', '.join(image.name for image in images) or 'none'
+    raise ValueError(
+        f'Export page mismatch for {key}: PDF pages {pdf_pages}, PNG pages {len(images)} '
+        f'({filenames}); expected unique, consecutive page numbers starting at 1'
+    )
+
+
 def harmony_onsets(path):
     """Measure-relative quarter-note positions from partwise MusicXML."""
     score = ET.parse(path).getroot()
@@ -167,6 +198,9 @@ def main():
         p.error('Source must be an existing approved native .mscz file')
     if not args.mscore.is_file():
         p.error('MuseScore executable not found; use --mscore')
+    pdfinfo = shutil.which('pdfinfo')
+    if pdfinfo is None:
+        p.error('PDF page verification requires Poppler pdfinfo on PATH')
     if args.out_dir.exists() and any(args.out_dir.iterdir()):
         p.error('Use a new or empty output directory; existing files are never overwritten')
     if not 72 <= args.dpi <= 600:
@@ -199,7 +233,7 @@ def main():
     source_timing = work/'source-timing.musicxml'
     if before.findall('.//Harmony/harmonyInfo'):
         run(args.mscore, args.source, '-o', source_timing)
-    created, reports = [], []
+    deliveries, reports = [], []
     for key in labels:
         fifths = KEYS[key]
         raw = ((7*fifths) % 12-source_pc) % 12
@@ -223,25 +257,22 @@ def main():
         report = verify(before, read_score(score), fifths, allowed, timing_exports=timing_exports)
         run(args.mscore, score, '-o', stage/'score.pdf')
         run(args.mscore, score, '-r', args.dpi, '-o', stage/'page.png')
-        pages = sorted(stage.glob('page-*.png'), key=lambda x:int(re.search(r'-(\d+)\.png$', x.name).group(1)))
-        if not pages and (stage/'page.png').exists():
-            pages = [stage/'page.png']
-        if not pages or not (stage/'score.pdf').is_file():
-            raise ValueError(f'Export missing for {key}')
+        pages = validate_export_pages(stage, key, pdfinfo)
         stem = f'{name}_{key}'
         files = [(score, args.out_dir/f'{stem}.mscz'), (stage/'score.pdf', args.out_dir/f'{stem}.pdf')]
         files += [(pg, args.out_dir/(f'{stem}.png' if len(pages) == 1 else f'{stem}_p{i:02}.png'))
                   for i, pg in enumerate(pages, 1)]
-        for source, target in files:
-            with target.open('xb') as stream:
-                stream.write(source.read_bytes())
-            created.append(target)
+        deliveries.extend(files)
         reports.append(dict(key=key, pages=len(pages), **report))
-        print(json.dumps(reports[-1], ensure_ascii=False), flush=True)
+    for source, target in deliveries:
+        with target.open('xb') as stream:
+            stream.write(source.read_bytes())
     if args.zip:
         with ZipFile(args.out_dir/f'{name}_악보모음.zip', 'x', ZIP_DEFLATED) as z:
-            for path in created:
+            for _, path in deliveries:
                 z.write(path, arcname=path.name)
+    for report in reports:
+        print(json.dumps(report, ensure_ascii=False), flush=True)
     (work/'verification.json').write_text(json.dumps(reports, ensure_ascii=False, indent=2), encoding='utf-8')
     print(f'Completed. Inspect every rendered page visually. Verification: {work / "verification.json"}')
 
